@@ -341,11 +341,6 @@ function comptes(b){
   if(isTr(t)){x.reel-=m;if(o[t.vers]){o[t.vers].reel+=m;o[t.vers].n++}}else x.reel+=signe(t)*m});
  PAY.forEach(k=>{const x=o[k];x.fin=x.reel+x.attendu-x.aPayer});
  return o}
-// prévu / réel par catégorie (revenus, épargne, chaque groupe de dépenses)
-function categories(b){
- const r=t=>somme(S.tx.filter(x=>x.type===t)),pv=t=>S.postes.filter(p=>p.type===t).reduce((a,p)=>a+mensuel(p),0);
- return types().map(t=>({t,nom:lab(t),c:col(t),prevu:pv(t),reel:r(t)})).filter(x=>x.prevu||x.reel);
-}
 /* graphe prévu / réel : deux barres fines par ligne (prévu en clair, réel plein), même échelle pour toutes les lignes,
    ligne du zéro quand une valeur est négative ; le montant est toujours écrit à côté (jamais la couleur seule) */
 function pairChart(rows,leg=["Prévu","Réel"]){
@@ -415,7 +410,7 @@ function vAccueil(){
  <div class="big">${ar(Math.abs(b.reste))}</div>
  <div class="mute">${neg?"À rattraper le mois prochain sur les variables, sans toucher à l'épargne.":b.reste>0?split:"Note tes revenus et dépenses pour voir ton reste."}</div>
  <div class="stats">${stat("Revenu","Revenus",b.rev,b.pRev)}${stat("Variable","Dépenses",b.dep,b.pDep)}${stat("Épargne","Épargne",b.ep,b.pEp)}</div>${excep}
- ${b.reste>0?`<button class="btn" id="virer">J'ai viré le surplus sur mes poches</button>`:""}</section><h2 style="margin-bottom:4px">Détail du mois</h2>${vComptes(b)}${vCats(b)}${groups}`;
+ ${b.reste>0?`<button class="btn" id="virer">J'ai viré le surplus sur mes poches</button>`:""}</section><h2 style="margin-bottom:4px">Détail du mois</h2>${vComptes(b)}${groups}`;
 }
 // reste prévu / réel sur Banque, MVola, Espèces + combien retirer ou laisser sur chaque compte
 // rapprochement par compte : ce que l'app calcule (solde de début + mouvements notés) face à ce que tu as vraiment en main
@@ -438,11 +433,6 @@ function vComptes(b){
  const aside=nbF?`${ecT===0?"✓":sg(ecT)}<small>${ecT===0?"tout correspond":"écart total"}</small>`:`<small>à faire le point</small>`;
  return sec("comptes",`<span class="sw" style="background:var(--ink)"></span>Mes comptes : calculé / en main`,aside,`<p class="mute" style="margin:8px 0 0"><b>Calculé</b> : solde de début de période + tout ce que tu as noté sur ce compte (revenus, dépenses, épargne, retraits…). <b>En main</b> : ce que tu as vraiment, compté ou lu sur ton relevé. L'écart montre ce qui n'a pas été noté.</p>
  ${manqueDeb?`<div class="excep">Indique une fois ce que tu avais sur chaque compte au début de la période : les mois suivants, le solde en main de fin sera reporté automatiquement.</div>`:""}${btns}${pairChart(rows,["Calculé","En main"])}`);
-}
-function vCats(b){
- const rows=categories(b).map(x=>{const d=x.t!=="Revenu"&&x.t!=="Épargne",e=x.prevu-x.reel;
-  return{...x,sw:sw(x.t),sub:!x.prevu?"":d?(e<0?`<span class="warn">Dépassé de ${ar(-e)}</span>`:`Reste ${ar(e)} · ${Math.round(x.reel/x.prevu*100)} % utilisé`):(e>0?`${x.t==="Revenu"?"Manque":"À verser"} ${ar(e)}`:"✓ Atteint")}});
- return rows.length?sec("cats",`<span class="sw" style="background:var(--mute)"></span>Toutes les catégories (graphe)`,`${rows.length}<small>catégories</small>`,`<p class="mute" style="margin:8px 0 0">Prévu et réel du mois, sur la même échelle.</p>${pairChart(rows)}`):"";
 }
 function vAnnee(){
  const y=S.mois.slice(0,4),{months,reel}=bilanAn(y),cur=moisDe(today());
