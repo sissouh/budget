@@ -51,14 +51,22 @@ const CLIENT_ID=((window.BUDGET_CONFIG||{}).clientId||"").trim();
 let L=null;
 const S={postes:[],groupes:[],couleurs:{},periodes:{},perEdit:false,perForm:null,add:{type:"Variable",freq:"mois"},mois:today().slice(0,7),vue:"mois",epv:"epargne",tx:[],ep:[],deb:[],inv:[],ready:false,form:{type:"Dépense",poste:null},sync:{state:"idle",msg:""}};
 const P=id=>S.postes.find(p=>p.id===id);
-const isDep=t=>t!=="Revenu"&&t!=="Épargne"&&t!=="Investissement";
-const payDe=t=>t.pay||(P(t.poste)||{}).pay||"Espèces";
+const isDep=t=>t!=="Revenu"&&t!=="Épargne"&&t!=="Investissement"&&t!=="Transfert";
+// compte (Banque, MVola, Espèces) : celui choisi sur le poste, sinon deviné d'après son nom et son type
+const defPay=p=>!p?"Espèces":/mvola/i.test(p.nom)?"MVola":/banque/i.test(p.nom)?"Banque":p.type==="Revenu"||p.type==="Épargne"?"Banque":"Espèces";
+const pPay=p=>PAY.includes(p&&p.pay)?p.pay:defPay(p);
+const payDe=t=>PAY.includes(t.pay)?t.pay:t.type==="Déblocage"||INV.includes(t.type)?"Banque":pPay(P(t.poste));
+// la ligne passe-t-elle par un compte du budget ? (pas les déblocages hors budget ni les opérations entre poche et investissement)
+const aCompte=t=>t.type==="Déblocage"?!t.hors:INV.includes(t.type)?!t.ep:true;
+const isTr=t=>t.type==="Transfert";
+const signe=t=>["Revenu","Déblocage","Retour","Bénéfice"].includes(t.type)?1:-1;
+const libPay=type=>type==="Revenu"?"Reçu sur":type==="Épargne"?"Versé depuis":type==="Déblocage"?"Versé sur":type==="Investir"?"Payé depuis":INV.includes(type)?"Reçu sur":"Payé en";
 const isInv=t=>INV.includes(t.type);
 const col=t=>S.couleurs[t]||COL[t]||"#475569";
 const sw=t=>`<span class="sw" style="background:${esc(col(t))}"></span>`;
 const types=()=>["Revenu","Épargne",...S.groupes];
 const lab=t=>t==="Revenu"?"Revenus":t==="Épargne"?"Poches d'épargne":t==="Fixe"?"Dépenses fixes":t==="Variable"?"Dépenses variables":"Dépenses – "+t;
-function applyCfg(){S.postes=clone(L.cfg.postes);S.groupes=[...L.cfg.groupes];S.couleurs={...L.cfg.couleurs};S.periodes=clone(L.cfg.periodes||{})}
+function applyCfg(){S.postes=clone(L.cfg.postes);S.groupes=[...L.cfg.groupes];S.couleurs={...L.cfg.couleurs};S.periodes=clone(L.cfg.periodes||{});S.soldes=clone(L.cfg.soldes||{})}
 
 /* ================= périodes de budget (de paie à paie) =================
    Un « mois » de budget peut avoir ses propres dates : ex. Décembre = du 26 nov. au 24 déc.,
@@ -88,6 +96,7 @@ const idb={
 async function persist(){try{await idb.set("etat",L)}catch(e){toast("Impossible d'enregistrer sur le téléphone : "+(e.message||e))}}
 
 const store={
+ async upd(t){const i=L.tx.findIndex(x=>x.id===t.id);if(i<0)return;L.tx[i]=t;L.pending++;await persist();this.emit();syncSoon()},
  emit(){L.tx.forEach(t=>t.mois=moisDe(t.date));S.tx=L.tx.filter(t=>t.mois===S.mois);S.ep=L.tx.filter(t=>t.type==="Épargne");S.deb=L.tx.filter(t=>t.type==="Déblocage");S.inv=L.tx.filter(isInv);render()},
  async add(t){L.tx.push(t);delete L.del[t.id];L.pending++;await persist();this.emit();syncSoon()},
  async del(id){L.tx=L.tx.filter(x=>x.id!==id);L.del[id]=Date.now();L.pending++;await persist();this.emit();syncSoon()},
@@ -158,13 +167,13 @@ async function api(url,opt={}){
 const SH="https://sheets.googleapis.com/v4/spreadsheets";
 const SHEET_NAME="Mon budget Ar — données";
 const TABS=[
- ["Journal",["Date","Poste","Type","Montant (Ar)","Note","Mois","ID","ID poste","Horodatage","Motif du déblocage","Compté dans le mois","Paiement","Poche (investissement)"]],
- ["Postes",["ID","Type","Nom","Montant","Fréquence","Objectif","Déjà épargné / investi","% du surplus","Paiement"]],
+ ["Journal",["Date","Poste","Type","Montant (Ar)","Note","Mois","ID","ID poste","Horodatage","Motif du déblocage","Compté dans le mois","Compte","Poche (investissement)","Modifié le (horodatage)"]],
+ ["Postes",["ID","Type","Nom","Montant","Fréquence","Objectif","Déjà épargné / investi","% du surplus","Compte"]],
  ["Groupes",["Groupe","Couleur"]],
  ["Supprimés",["ID","Supprimé le (horodatage)"]],
  ["Réglages",["Clé","Valeur"]]
 ];
-const COLS={Journal:"M",Postes:"I",Groupes:"B",Supprimés:"B",Réglages:"B"};
+const COLS={Journal:"N",Postes:"I",Groupes:"B",Supprimés:"B",Réglages:"B"};
 const serial=iso=>{const[y,m,d]=iso.split("-").map(Number);return Date.UTC(y,m-1,d)/864e5+25569};
 function toISO(v){
  if(typeof v==="number"&&v>0){const d=new Date(Math.round((v-25569)*864e5));return d.getUTCFullYear()+"-"+pad(d.getUTCMonth()+1)+"-"+pad(d.getUTCDate())}
@@ -194,7 +203,7 @@ function readRemote(vr){
   const p={id:String(r[0]),type:String(r[1]||"Variable"),nom:String(r[2]),montant:+r[3]||0,freq:String(r[4]||"mois")};
   if(p.type==="Épargne"){p.objectif=+r[5]||0;p.depart=+r[6]||0;p.part=+r[7]||0}
   else if(p.type==="Investissement")p.depart=+r[6]||0;
-  else if(p.type!=="Revenu"&&PAY.includes(String(r[8]||"")))p.pay=String(r[8]);
+  if(p.type!=="Investissement"&&PAY.includes(String(r[8]||"")))p.pay=String(r[8]);
   return p});
  const couleurs={};vg.forEach(r=>{if(r[0]&&r[1])couleurs[String(r[0])]=String(r[1])});
  const groupes=vg.map(r=>String(r[0]||"")).filter(g=>g&&g!=="Revenu"&&g!=="Épargne");
@@ -203,19 +212,23 @@ function readRemote(vr){
  const tx=[];
  vj.forEach(r=>{const date=toISO(r[0]),m=+r[3];if(!date||!m)return;
   let pid=String(r[7]||""),type=String(r[2]||"");
-  if(!pid){const p=byName[String(r[1]||"").toLowerCase()];if(!p)return;pid=p.id;fix=true}
+  if(!pid&&type!=="Transfert"){const p=byName[String(r[1]||"").toLowerCase()];if(!p)return;pid=p.id;fix=true}
   if(!type){type=(byId[pid]||{}).type||"Variable";fix=true}
   let id=String(r[6]||"");if(!id){id=uid();fix=true}
   const t={id,date,mois:date.slice(0,7),poste:pid,type,montant:m,note:String(r[4]||""),ts:+r[8]||0};
   if(type==="Déblocage"){t.motif=String(r[9]||"Autre");t.hors=String(r[10]||"")==="Non"}
   if(PAY.includes(String(r[11]||"")))t.pay=String(r[11]);
   if(INV.includes(type))t.ep=String(r[12]||"");
+  if(type==="Transfert")t.vers=String(r[12]||"Espèces");
+  if(+r[13])t.u=+r[13];
   tx.push(t)});
  const del={};vd.forEach(r=>{if(r[0])del[String(r[0])]=+r[1]||1});
- const reg={},periodes={};vs.forEach(r=>{if(!r[0])return;const k=String(r[0]);reg[k]=r[1];
+ const reg={},periodes={},soldes={};vs.forEach(r=>{if(!r[0])return;const k=String(r[0]);reg[k]=r[1];
   const pm=k.match(/^Période (\d{4}-\d{2})$/),pv=String(r[1]||"").match(/(\d{4}-\d{2}-\d{2}).*?(\d{4}-\d{2}-\d{2})/);
-  if(pm&&pv)periodes[pm[1]]={d:pv[1],f:pv[2]}});
- return{postes,groupes,couleurs,periodes,tx,del,cfgTs:+reg.configTs||0,fix};
+  if(pm&&pv)periodes[pm[1]]={d:pv[1],f:pv[2]};
+  const sm=k.match(/^Solde (\d{4}-\d{2}) (Espèces|MVola|Banque) (début|en main)$/);
+  if(sm&&r[1]!==""&&r[1]!==undefined){const o=soldes[sm[1]]||(soldes[sm[1]]={d:{},f:{}});o[sm[3]==="début"?"d":"f"][sm[2]]=+r[1]||0}});
+ return{postes,groupes,couleurs,periodes,soldes,tx,del,cfgTs:+reg.configTs||0,fix};
 }
 let syncing=false,again=false,timer=null;
 function syncSoon(ms=1500){clearTimeout(timer);timer=setTimeout(()=>sync().catch(()=>{}),ms);renderSync()}
@@ -233,12 +246,12 @@ async function sync(){
   const R=readRemote(got.valueRanges);
   // fusion (calculée d'un coup, sans attente, pour ne rien perdre de ce qui est noté pendant la sauvegarde)
   const del={...R.del};for(const[k,v]of Object.entries(L.del))del[k]=Math.max(del[k]||0,v);
-  const map=new Map();R.tx.forEach(t=>map.set(t.id,t));L.tx.forEach(t=>map.set(t.id,t));
+  const map=new Map();R.tx.forEach(t=>map.set(t.id,t));L.tx.forEach(t=>{const r=map.get(t.id);if(!r||(t.u||0)>=(r.u||0))map.set(t.id,t)});
   const merged=[...map.values()].filter(t=>!del[t.id]);
   const remoteIds=new Set(R.tx.map(t=>t.id));
   let cfgChanged=false;
-  if(R.postes.length&&R.cfgTs>L.cfgTs){L.cfg={postes:R.postes,groupes:R.groupes.length?R.groupes:L.cfg.groupes,couleurs:R.couleurs,periodes:R.periodes};L.cfgTs=R.cfgTs;cfgChanged=true}
-  const needWrite=L.pending>0||R.fix||!R.postes.length||L.cfgTs>R.cfgTs||merged.length!==R.tx.length||merged.some(t=>!remoteIds.has(t.id))||Object.keys(del).length!==Object.keys(R.del).length;
+  if(R.postes.length&&R.cfgTs>L.cfgTs){L.cfg={postes:R.postes,groupes:R.groupes.length?R.groupes:L.cfg.groupes,couleurs:R.couleurs,periodes:R.periodes,soldes:R.soldes};L.cfgTs=R.cfgTs;cfgChanged=true}
+  const needWrite=L.pending>0||R.fix||!R.postes.length||L.cfgTs>R.cfgTs||merged.length!==R.tx.length||merged.some(t=>!remoteIds.has(t.id))||R.tx.some(r=>{const t=map.get(r.id);return t&&(t.u||0)!==(r.u||0)})||Object.keys(del).length!==Object.keys(R.del).length;
   L.tx=merged;L.del=del;
   if(cfgChanged)applyCfg();
   await persist();store.emit();
@@ -252,11 +265,12 @@ async function sync(){
 async function writeAll(id){
  const name={};L.cfg.postes.forEach(p=>name[p.id]=p.nom);
  const rows={
-  Journal:[...L.tx].sort((a,b)=>(a.date+(a.ts||0)).localeCompare(b.date+(b.ts||0))).map(t=>[serial(t.date),name[t.poste]||"Poste supprimé",t.type,+t.montant||0,t.note||"",t.mois,t.id,t.poste,t.ts||0,...(t.type==="Déblocage"?[t.motif||"Autre",t.hors?"Non":"Oui"]:["",""]),isDep(t.type)&&!isInv(t)&&t.type!=="Déblocage"?payDe(t):"",isInv(t)?t.ep||"":""]),
-  Postes:L.cfg.postes.map(p=>{const e=p.type==="Épargne",iv=p.type==="Investissement";return[p.id,p.type,p.nom,+p.montant||0,p.freq||"mois",e?+p.objectif||0:"",e||iv?+p.depart||0:"",e?+p.part||0:"",isDep(p.type)?p.pay||"Espèces":""]}),
+  Journal:[...L.tx].sort((a,b)=>(a.date+(a.ts||0)).localeCompare(b.date+(b.ts||0))).map(t=>[serial(t.date),isTr(t)?`${t.pay} → ${t.vers}`:name[t.poste]||"Poste supprimé",t.type,+t.montant||0,t.note||"",t.mois,t.id,t.poste,t.ts||0,...(t.type==="Déblocage"?[t.motif||"Autre",t.hors?"Non":"Oui"]:["",""]),aCompte(t)?payDe(t):"",isInv(t)?t.ep||"":isTr(t)?t.vers:"",t.u||""]),
+  Postes:L.cfg.postes.map(p=>{const e=p.type==="Épargne",iv=p.type==="Investissement";return[p.id,p.type,p.nom,+p.montant||0,p.freq||"mois",e?+p.objectif||0:"",e||iv?+p.depart||0:"",e?+p.part||0:"",iv?"":pPay(p)]}),
   Groupes:[...L.cfg.groupes.map(g=>[g,L.cfg.couleurs[g]||""]),...["Revenu","Épargne"].filter(k=>L.cfg.couleurs[k]).map(k=>[k,L.cfg.couleurs[k]])],
   Supprimés:Object.entries(L.del).map(([k,v])=>[k,v]),
-  Réglages:[["configTs",L.cfgTs],["Dernière sauvegarde",new Date().toLocaleString("fr-FR")],...Object.entries(L.cfg.periodes||{}).sort().map(([m,p])=>["Période "+m,p.d+" au "+p.f])]
+  Réglages:[["configTs",L.cfgTs],["Dernière sauvegarde",new Date().toLocaleString("fr-FR")],...Object.entries(L.cfg.periodes||{}).sort().map(([m,p])=>["Période "+m,p.d+" au "+p.f]),
+   ...Object.entries(L.cfg.soldes||{}).sort().flatMap(([m,o])=>[["d","début"],["f","en main"]].flatMap(([c,l])=>PAY.filter(k=>o[c]&&o[c][k]!==undefined).map(k=>["Solde "+m+" "+k+" "+l,o[c][k]])))]
  };
  const data=Object.entries(rows).filter(([,v])=>v.length).map(([t,v])=>({range:`${t}!A2`,values:v}));
  // en-têtes des colonnes ajoutées après coup (Sheets créés avant les déblocages)
@@ -296,7 +310,7 @@ const fluxEp=(l,id)=>l.reduce((a,t)=>{const m=+t.montant||0;
  if(isInv(t)&&t.ep&&(!id||t.ep===id))return a+(t.type==="Investir"?-m:m);
  return a},0);
 function bilan(){
- const reel={};for(const t of S.tx)if(t.type!=="Déblocage"&&!isInv(t))reel[t.poste]=(reel[t.poste]||0)+(+t.montant||0);
+ const reel={};for(const t of S.tx)if(t.type!=="Déblocage"&&!isInv(t)&&!isTr(t))reel[t.poste]=(reel[t.poste]||0)+(+t.montant||0);
  const sum=(type,f)=>S.postes.filter(p=>p.type===type).reduce((a,p)=>a+f(p),0);
  const R=t=>S.tx.filter(x=>x.type===t).reduce((a,x)=>a+(+x.montant||0),0);
  const rev=R("Revenu"),ep=R("Épargne"),dep=S.groupes.reduce((a,g)=>a+R(g),0);
@@ -315,13 +329,32 @@ const placements=()=>S.postes.filter(p=>p.type==="Investissement");
 function invest(p){const l=S.inv.filter(t=>t.poste===p.id),k=x=>somme(l.filter(t=>t.type===x));
  const mise=(+p.depart||0)+k("Investir"),ret=k("Retour"),ben=k("Bénéfice");
  return{mise,ret,ben,encours:mise-ret,rdt:mise?ben/mise*100:0,n:l.length}}
-// répartition des dépenses du mois par moyen de paiement :
-// reste = ce qui reste à payer sur chaque poste, rangé selon le moyen prévu du poste ; payé = selon chaque ligne
-function parPay(b){
- const o={};PAY.forEach(k=>o[k]={prevu:0,paye:0,reste:0});
- S.postes.filter(p=>S.groupes.includes(p.type)).forEach(p=>{const x=o[PAY.includes(p.pay)?p.pay:"Espèces"],pv=mensuel(p);x.prevu+=pv;x.reste+=Math.max(0,pv-(b.reel[p.id]||0))});
- S.tx.filter(t=>S.groupes.includes(t.type)).forEach(t=>{const k=payDe(t);(o[k]||o["Espèces"]).paye+=+t.montant||0});
+// reste par compte (Banque, MVola, Espèces) pour le mois :
+// prévu = revenus prévus − épargne et dépenses prévues ; réel = tout ce qui est entré − sorti sur ce compte
+// à payer / attendu = ce qui reste à sortir / à recevoir sur chaque poste, rangé selon le compte du poste
+function comptes(b){
+ const o={};PAY.forEach(k=>o[k]={prevu:0,reel:0,aPayer:0,attendu:0,n:0});
+ S.postes.filter(p=>p.type==="Revenu"||p.type==="Épargne"||S.groupes.includes(p.type)).forEach(p=>{
+  const x=o[pPay(p)],pv=mensuel(p),r=b.reel[p.id]||0;
+  if(p.type==="Revenu"){x.prevu+=pv;x.attendu+=Math.max(0,pv-r)}else{x.prevu-=pv;x.aPayer+=Math.max(0,pv-r)}});
+ S.tx.filter(aCompte).forEach(t=>{const x=o[payDe(t)],m=+t.montant||0;if(!x)return;x.n++;
+  if(isTr(t)){x.reel-=m;if(o[t.vers]){o[t.vers].reel+=m;o[t.vers].n++}}else x.reel+=signe(t)*m});
+ PAY.forEach(k=>{const x=o[k];x.fin=x.reel+x.attendu-x.aPayer});
  return o}
+// prévu / réel par catégorie (revenus, épargne, chaque groupe de dépenses)
+function categories(b){
+ const r=t=>somme(S.tx.filter(x=>x.type===t)),pv=t=>S.postes.filter(p=>p.type===t).reduce((a,p)=>a+mensuel(p),0);
+ return types().map(t=>({t,nom:lab(t),c:col(t),prevu:pv(t),reel:r(t)})).filter(x=>x.prevu||x.reel);
+}
+/* graphe prévu / réel : deux barres fines par ligne (prévu en clair, réel plein), même échelle pour toutes les lignes,
+   ligne du zéro quand une valeur est négative ; le montant est toujours écrit à côté (jamais la couleur seule) */
+function pairChart(rows,leg=["Prévu","Réel"]){
+ const all=rows.flatMap(r=>[r.prevu,r.reel??0]),lo=Math.min(0,...all),hi=Math.max(0,...all),span=Math.max(1,hi-lo),z=-lo/span*100;
+ const bar=(v,cls,c,lbl)=>{const w=Math.abs(v)/span*100;return`<div class="pb ${cls}" role="img" aria-label="${esc(lbl)}"><i style="left:${v<0?z-w:z}%;width:${v?Math.max(w,1.2):0}%;--c:${esc(c)}"></i>${lo<0?`<b style="left:${z}%"></b>`:""}</div>`};
+ const sg=v=>(v<0?"−":"")+ar(Math.abs(v)),L0=leg[0].toLowerCase(),L1=leg[1].toLowerCase();
+ return`<div class="legend" aria-hidden="true"><span><i class="lg pv"></i>${esc(leg[0])}</span><span><i class="lg rl"></i>${esc(leg[1])}</span></div>`+rows.map(r=>`<div class="pr"><div class="l"><span class="n">${r.sw||`<span class="sw" style="background:${esc(r.c)}"></span>`}${esc(r.nom)}</span><span class="v${r.reel<0?" neg":""}">${r.reel==null?`<span class="mute" style="font-weight:400">${esc(L1)} : à saisir</span>`:sg(r.reel)}<small>${esc(L0)} ${sg(r.prevu)}</small></span></div>
+  ${bar(r.prevu,"pv",r.c,`${r.nom}, ${L0} ${ar(r.prevu)}`)}${r.reel==null?"":bar(r.reel,"rl",r.c,`${r.nom}, ${L1} ${ar(r.reel)}`)}${r.sub?`<div class="st">${r.sub}</div>`:""}</div>`).join("");
+}
 const moisLabel=m=>MOIS[+m.slice(5)-1]+" "+m.slice(0,4);
 function shiftMois(d){S.mois=moisDec(S.mois,d);S.perEdit=false;store.emit()}
 // bandeau « Du 26 nov. au 24 déc. » + formulaire des dates de la période
@@ -346,7 +379,7 @@ function statut(type,r,pv){
 }
 function bilanAn(y){
  const tx=L.tx.filter(t=>t.mois.slice(0,4)===y),reel={};
- for(const t of tx)if(t.type!=="Déblocage"&&!isInv(t))reel[t.poste]=(reel[t.poste]||0)+(+t.montant||0);
+ for(const t of tx)if(t.type!=="Déblocage"&&!isInv(t)&&!isTr(t))reel[t.poste]=(reel[t.poste]||0)+(+t.montant||0);
  const months=MOIS.map((nom,i)=>{const m=y+"-"+pad(i+1),l=tx.filter(t=>t.mois===m);
   const R=f=>l.filter(f).reduce((a,x)=>a+(+x.montant||0),0);
   const rev=R(t=>t.type==="Revenu"),ep=R(t=>t.type==="Épargne"),dep=R(t=>S.groupes.includes(t.type)),deb=R(t=>t.type==="Déblocage"&&!t.hors),inv=invIn(l)-invOut(l);
@@ -356,6 +389,14 @@ function bilanAn(y){
 const stat=(t,label,v,sub)=>`<div class="stat"><span class="k">${sw(t)}${label}</span><b>${ar(v)}</b>${sub!==undefined?`<small>prévu ${ar(sub)}</small>`:""}</div>`;
 const segVue=()=>`<div class="seg two" role="tablist">${[["mois","Mois"],["annee","Année"]].map(([k,l])=>`<button type="button" role="tab" aria-selected="${S.vue===k}" data-vue="${k}" class="${S.vue===k?"on":""}">${l}</button>`).join("")}</div>`;
 
+/* ================= menus ouvrants =================
+   Chaque section se replie : seul son titre (et son chiffre clé) reste visible, pour ne pas faire défiler toute la page.
+   L'état ouvert / fermé est retenu sur ce téléphone. */
+const OUV=(()=>{try{return JSON.parse(localStorage.getItem("ouvert")||"{}")}catch(e){return{}}})();
+function sec(key,titre,aside,body,def=false){
+ const o=key in OUV?OUV[key]:def;
+ return`<details class="sec" data-sec="${esc(key)}"${o?" open":""}><summary><span class="t">${titre}</span>${aside?`<span class="a">${aside}</span>`:""}</summary><div class="sb">${body}</div></details>`;
+}
 /* ================= vues ================= */
 function vAccueil(){
  if(S.vue==="annee")return vAnnee();
@@ -364,7 +405,8 @@ function vAccueil(){
   const rows=S.postes.filter(p=>p.type===type).map(p=>{
    const pv=mensuel(p),r=b.reel[p.id]||0,over=isDep(type)&&r>pv,pct=pv?Math.min(100,r/pv*100):(r?100:0),st=statut(type,r,pv);
    return`<button class="row${over?" over":""}" style="--c:${esc(col(type))}" data-add="${esc(p.id)}"><div class="l"><span class="n">${esc(p.nom)}</span><span class="v">${ar(r)}<small>/ ${ar(pv)}</small></span></div><div class="bar"><i style="width:${pct}%;background:${esc(col(type))}"></i></div>${st?`<div class="st">${esc(st)}</div>`:""}</button>`}).join("");
-  return rows?`<h2>${sw(type)}${esc(lab(type))}</h2>${rows}`:""}).join("");
+  const ps=S.postes.filter(p=>p.type===type),tr=ps.reduce((a,p)=>a+(b.reel[p.id]||0),0),tp=ps.reduce((a,p)=>a+mensuel(p),0);
+  return rows?sec("m:"+type,sw(type)+esc(lab(type)),`${ar(tr)}<small>/ ${ar(tp)}</small>`,rows):""}).join("");
  const split=b.reste>0?poches().map(p=>`${esc(p.nom)} : <b>${ar(b.reste*(+p.part||0)/100)}</b>`).join(" · "):"";
  const excep=(b.deb||b.debH?`<div class="excep"><b>Exception :</b> ${[b.deb?`${ar(b.deb)} débloqué de l'épargne, compté dans le reste`:"",b.debH?`${ar(b.debH)} débloqué hors budget`:""].filter(Boolean).join(" · ")}</div>`:"")
   +(b.iO||b.iI?`<div class="excep" style="border-color:${INVC}"><b>Investissement :</b> ${[b.iO?`${ar(b.iO)} investi depuis le budget`:"",b.iI?`${ar(b.iI)} de retours et bénéfices reçus`:""].filter(Boolean).join(" · ")}</div>`:"");
@@ -373,14 +415,34 @@ function vAccueil(){
  <div class="big">${ar(Math.abs(b.reste))}</div>
  <div class="mute">${neg?"À rattraper le mois prochain sur les variables, sans toucher à l'épargne.":b.reste>0?split:"Note tes revenus et dépenses pour voir ton reste."}</div>
  <div class="stats">${stat("Revenu","Revenus",b.rev,b.pRev)}${stat("Variable","Dépenses",b.dep,b.pDep)}${stat("Épargne","Épargne",b.ep,b.pEp)}</div>${excep}
- ${b.reste>0?`<button class="btn" id="virer">J'ai viré le surplus sur mes poches</button>`:""}</section>${vPay(b)}${groups}`;
+ ${b.reste>0?`<button class="btn" id="virer">J'ai viré le surplus sur mes poches</button>`:""}</section><h2 style="margin-bottom:4px">Détail du mois</h2>${vComptes(b)}${vCats(b)}${groups}`;
 }
-// combien retirer en espèces / laisser sur MVola / en banque pour les dépenses du mois
-function vPay(b){
- const o=parPay(b);if(!PAY.some(k=>o[k].prevu||o[k].paye))return"";
- const rows=PAY.map(k=>{const x=o[k],pct=x.prevu?Math.min(100,(x.prevu-x.reste)/x.prevu*100):(x.paye?100:0);if(!x.prevu&&!x.paye)return"";
-  return`<div class="row" style="--c:${PAYC[k]};cursor:default"><div class="l"><span class="n">${k}</span><span class="v">${ar(x.reste)}<small>${PAYTXT[k]}</small></span></div><div class="bar"><i style="width:${pct}%;background:${PAYC[k]}"></i></div><div class="st">Prévu ${ar(x.prevu)} · déjà payé en ${k==="Espèces"?"espèces":k} ${ar(x.paye)}</div></div>`}).join("");
- return`<h2>Dépenses par moyen de paiement</h2><p class="mute" style="margin-top:-4px">Ce qu'il reste à payer ce mois-ci, selon le moyen prévu pour chaque poste.</p>${rows}`;
+// reste prévu / réel sur Banque, MVola, Espèces + combien retirer ou laisser sur chaque compte
+// rapprochement par compte : ce que l'app calcule (solde de début + mouvements notés) face à ce que tu as vraiment en main
+function soldesMois(m){const o=S.soldes[m]||{},pr=S.soldes[moisDec(m,-1)]||{};
+ const d={},src={};PAY.forEach(k=>{if(o.d&&o.d[k]!==undefined){d[k]=o.d[k];src[k]="saisi"}else if(pr.f&&pr.f[k]!==undefined){d[k]=pr.f[k];src[k]="reporté"}});
+ return{d,src,f:{...(o.f||{})}}}
+function vComptes(b){
+ const o=comptes(b),so=soldesMois(S.mois),sg=v=>(v<0?"−":"")+ar(Math.abs(v));
+ const ks=PAY.filter(k=>o[k].prevu||o[k].reel||o[k].n||o[k].aPayer||so.d[k]!==undefined||so.f[k]!==undefined);
+ const btns=`<div class="duo"><button class="btn sm" id="point">Ce que j'ai en main</button><button class="btn ghost sm" id="transf">Retrait / transfert</button></div>`;
+ if(!ks.length)return sec("comptes",`<span class="sw" style="background:var(--ink)"></span>Mes comptes : calculé / en main`,"",`<p class="mute" style="margin:8px 0 0">Indique ce que tu as sur chaque compte pour comparer avec les calculs de l'app.</p>${btns}`);
+ let ecT=0,nbF=0,manqueDeb=false;
+ const rows=ks.map(k=>{const x=o[k],deb=so.d[k],fin=so.f[k];
+  if(deb===undefined)manqueDeb=true;
+  const calc=(deb||0)+x.reel,est=calc+x.attendu-x.aPayer,ec=fin===undefined?null:fin-calc;
+  if(ec!==null){ecT+=ec;nbF++}
+  const ecTxt=ec===null?"":ec===0?`<b class="okc">✓ tout correspond</b>`:ec<0?`<b class="warn">il manque ${ar(-ec)}</b> (dépense ou retrait non noté ?)`:`<b>${ar(ec)} en trop</b> (revenu non noté ?)`;
+  return{nom:k,c:PAYC[k],prevu:calc,reel:fin===undefined?null:fin,sub:[deb===undefined?`<span class="warn">solde de début à saisir</span>`:`début ${sg(deb)}${so.src[k]==="reporté"?" (reporté)":""}`,
+   ecTxt,x.aPayer?`encore à payer ${ar(x.aPayer)} ${PAYTXT[k]}`:"",x.attendu?`revenus attendus ${ar(x.attendu)}`:"",x.aPayer||x.attendu?`fin de mois estimée ${sg(est)}`:""].filter(Boolean).join(" · ")}});
+ const aside=nbF?`${ecT===0?"✓":sg(ecT)}<small>${ecT===0?"tout correspond":"écart total"}</small>`:`<small>à faire le point</small>`;
+ return sec("comptes",`<span class="sw" style="background:var(--ink)"></span>Mes comptes : calculé / en main`,aside,`<p class="mute" style="margin:8px 0 0"><b>Calculé</b> : solde de début de période + tout ce que tu as noté sur ce compte (revenus, dépenses, épargne, retraits…). <b>En main</b> : ce que tu as vraiment, compté ou lu sur ton relevé. L'écart montre ce qui n'a pas été noté.</p>
+ ${manqueDeb?`<div class="excep">Indique une fois ce que tu avais sur chaque compte au début de la période : les mois suivants, le solde en main de fin sera reporté automatiquement.</div>`:""}${btns}${pairChart(rows,["Calculé","En main"])}`);
+}
+function vCats(b){
+ const rows=categories(b).map(x=>{const d=x.t!=="Revenu"&&x.t!=="Épargne",e=x.prevu-x.reel;
+  return{...x,sw:sw(x.t),sub:!x.prevu?"":d?(e<0?`<span class="warn">Dépassé de ${ar(-e)}</span>`:`Reste ${ar(e)} · ${Math.round(x.reel/x.prevu*100)} % utilisé`):(e>0?`${x.t==="Revenu"?"Manque":"À verser"} ${ar(e)}`:"✓ Atteint")}});
+ return rows.length?sec("cats",`<span class="sw" style="background:var(--mute)"></span>Toutes les catégories (graphe)`,`${rows.length}<small>catégories</small>`,`<p class="mute" style="margin:8px 0 0">Prévu et réel du mois, sur la même échelle.</p>${pairChart(rows)}`):"";
 }
 function vAnnee(){
  const y=S.mois.slice(0,4),{months,reel}=bilanAn(y),cur=moisDe(today());
@@ -395,13 +457,14 @@ function vAnnee(){
   const rows=S.postes.filter(p=>p.type===type).map(p=>{
    const pv=mensuel(p)*nb,r=reel[p.id]||0,over=isDep(type)&&r>pv,pct=pv?Math.min(100,r/pv*100):(r?100:0),ecart=isDep(type)?pv-r:r-pv;
    return`<div class="row${over?" over":""}" style="--c:${esc(col(type))};cursor:default"><div class="l"><span class="n">${esc(p.nom)}</span><span class="v">${ar(r)}<small>/ ${ar(pv)}</small></span></div><div class="bar"><i style="width:${pct}%;background:${esc(col(type))}"></i></div><div class="st">Prévu sur l'année ${ar(mensuel(p)*12)}${nb&&(r||pv)?` · écart ${ecart<0?"−":"+"}${ar(Math.abs(ecart))}`:""}</div></div>`}).join("");
-  return rows?`<h2>${sw(type)}${esc(lab(type))}</h2>${rows}`:""}).join("");
+  const ps=S.postes.filter(p=>p.type===type),tr=ps.reduce((a,p)=>a+(reel[p.id]||0),0),tp=ps.reduce((a,p)=>a+mensuel(p)*nb,0);
+  return rows?sec("a:"+type,sw(type)+esc(lab(type)),`${ar(tr)}<small>/ ${ar(tp)}</small>`,rows):""}).join("");
  return`${segVue()}<div class="top"><button class="iconbtn" data-y="-1" aria-label="Année précédente">‹</button><h1>Bilan ${y}</h1><button class="iconbtn" data-y="1" aria-label="Année suivante">›</button></div>
  <section class="hero"><div class="mute">Surplus cumulé de l'année</div><div class="big">${ar(surplus)}</div>
  <div class="mute">${depass?`<span class="warn">Dépassements : ${ar(depass)}</span>`:"Aucun dépassement cette année."}</div>
  <div class="stats">${stat("Revenu","Revenus",tot("rev"))}${stat("Variable","Dépenses",tot("dep"))}${stat("Épargne","Épargne",tot("ep"))}</div></section>
- <h2>Reste mois par mois</h2><p class="mute" style="margin-top:-4px">Touche un mois pour voir son détail.</p>${mrows}
- <h2 style="margin-bottom:0">Réel vs prévu par poste</h2><p class="mute" style="margin-top:4px">${nb?`Prévu à date : ${nb} mois (${nb===12?"année complète":"janvier → "+MOIS[nb-1].toLowerCase()}).`:"Année pas encore commencée."}</p>${groups}`;
+ <h2 style="margin-bottom:4px">Détail de l'année</h2>${sec("a:mois",`<span class="sw" style="background:${esc(col("Épargne"))}"></span>Reste mois par mois`,"",`<p class="mute" style="margin:8px 0 0">Touche un mois pour voir son détail.</p>${mrows}`)}
+ <p class="mute" style="margin:14px 0 0">Réel vs prévu par poste · ${nb?`prévu à date : ${nb} mois (${nb===12?"année complète":"janvier → "+MOIS[nb-1].toLowerCase()}).`:"année pas encore commencée."}</p>${groups}`;
 }
 function vSaisir(){
  const f=S.form,cats=f.type==="Dépense"?S.groupes:[f.type];
@@ -410,7 +473,7 @@ function vSaisir(){
  <label class="f" for="mt">Montant (Ar)</label><input id="mt" class="amount" inputmode="numeric" autocomplete="off" placeholder="0" value="${esc(fi(f.montant))}">
  <div class="seg">${["Dépense","Revenu","Épargne"].map(t=>`<button type="button" data-t="${t}" class="${f.type===t?"on":""}">${t}</button>`).join("")}</div>
  ${chips}
- ${f.type==="Dépense"?`<div class="grp" style="font-weight:700;color:var(--ink)">Payé en</div><div class="seg" style="margin-top:6px">${PAY.map(k=>`<button type="button" data-pay="${k}" class="${(f.pay||"Espèces")===k?"on":""}" aria-pressed="${(f.pay||"Espèces")===k}">${k}</button>`).join("")}</div>`:""}
+ ${(()=>{const v=PAY.includes(f.pay)?f.pay:f.type==="Dépense"?"Espèces":"Banque";return`<div class="grp" style="font-weight:700;color:var(--ink)">${libPay(f.type)}</div><div class="seg" style="margin-top:6px">${PAY.map(k=>`<button type="button" data-pay="${k}" class="${v===k?"on":""}" aria-pressed="${v===k}">${k}</button>`).join("")}</div>`})()}
  <label class="f">Date<input id="dt" type="date" value="${esc(f.date||today())}"></label>
  <label class="f">Note (facultatif)<input id="nt" value="${esc(f.note||"")}" placeholder="ex. courses Leader Price"></label>
  <button class="btn" id="save" ${f.poste?"":"disabled"}>Enregistrer</button></form>`;
@@ -418,13 +481,15 @@ function vSaisir(){
 function vHisto(){
  const list=[...S.tx].sort((a,b)=>(b.date+(b.ts||0)).localeCompare(a.date+(a.ts||0)));
  let last="";const rows=list.map(t=>{const p=P(t.poste),h=t.date!==last?`<div class="grp">${esc(new Date(t.date+"T12:00").toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long"}))}</div>`:"";last=t.date;
+  if(isTr(t))return h+`<div class="tx" style="--c:var(--mute)"><button class="d" data-edit="${esc(t.id)}" aria-label="Modifier ce transfert">${esc(payDe(t))} → ${esc(t.vers)}<small>Retrait / transfert${t.note?" · "+esc(t.note):""}</small></button><div class="m" style="color:var(--mute)">⇄ ${ar(t.montant)}</div><button class="del" data-del="${esc(t.id)}" aria-label="Supprimer">×</button></div>`;
   const db=t.type==="Déblocage",iv=isInv(t),c=db?"#e07b00":iv?INVC:col(t.type);
   const sign=t.type==="Revenu"?"+":t.type==="Épargne"?"→ ":db?"← ":iv?(t.type==="Investir"?"−":"+"):"−";
   const sous=db?`Déblocage · ${t.motif||"Autre"}${t.note?" — "+t.note:""}${t.hors?" · hors budget":""}`
    :iv?`${INVL[t.type]} · ${(t.type==="Investir"?"depuis ":"vers ")+(t.ep?(P(t.ep)||{}).nom||"poche supprimée":"le budget du mois")}${t.note?" — "+t.note:""}`
-   :S.groupes.includes(t.type)?`${payDe(t)}${t.note?" · "+t.note:""}`:t.note||t.type;
-  return h+`<div class="tx" style="--c:${esc(c)}"><div class="d">${esc(p?p.nom:"Poste supprimé")}<small>${esc(sous)}</small></div><div class="m" style="color:${t.type==="Revenu"||t.type==="Épargne"||db||iv?esc(c):"inherit"}">${sign}${ar(t.montant)}</div><button class="del" data-del="${esc(t.id)}" aria-label="Supprimer">×</button></div>`}).join("");
- return`<div class="top"><button class="iconbtn" data-m="-1" aria-label="Mois précédent">‹</button><h1>${moisLabel(S.mois)}</h1><button class="iconbtn" data-m="1" aria-label="Mois suivant">›</button></div>${vPeriode()}${rows||`<div class="empty">Rien de noté ce mois-ci.<br>Appuie sur le + jaune pour commencer.</div>`}`;
+   :`${t.type==="Revenu"||t.type==="Épargne"?t.type+" · ":""}${payDe(t)}${t.note?" · "+t.note:""}`;
+  const cpt=(db||iv)&&aCompte(t)?" · "+payDe(t):"";
+  return h+`<div class="tx" style="--c:${esc(c)}"><button class="d" data-edit="${esc(t.id)}" aria-label="Modifier ${esc(p?p.nom:"cette ligne")}, ${esc(ar(t.montant))}">${esc(p?p.nom:"Poste supprimé")}<small>${esc(sous+cpt)}</small></button><div class="m" style="color:${t.type==="Revenu"||t.type==="Épargne"||db||iv?esc(c):"inherit"}">${sign}${ar(t.montant)}</div><button class="del" data-del="${esc(t.id)}" aria-label="Supprimer">×</button></div>`}).join("");
+ return`<div class="top"><button class="iconbtn" data-m="-1" aria-label="Mois précédent">‹</button><h1>${moisLabel(S.mois)}</h1><button class="iconbtn" data-m="1" aria-label="Mois suivant">›</button></div>${vPeriode()}${rows?`<p class="mute" style="margin:0 0 4px">Touche une ligne pour la modifier.</p>`+rows:""}${rows?"":`<div class="empty">Rien de noté ce mois-ci.<br>Appuie sur le + jaune pour commencer.</div>`}`;
 }
 const segEp=()=>`<div class="seg two" role="tablist">${[["epargne","Épargne"],["invest","Investissements"]].map(([k,l])=>`<button type="button" role="tab" aria-selected="${S.epv===k}" data-epv="${k}" class="${S.epv===k?"on":""}">${l}</button>`).join("")}</div>`;
 // patrimoine : tout l'argent mis de côté = poches d'épargne + capital encore placé dans les investissements
@@ -439,7 +504,8 @@ function vEpargne(){
  const cards=ps.map(p=>{const s=solde(p),o=+p.objectif||0,pct=o?Math.min(100,Math.max(0,s)/o*100):0,db=debloque(p);
   return`<div class="card"><div class="l"><b>${esc(p.nom)}</b><span class="mute">${Math.round(pct)} %</span></div><div class="big">${ar(s)}</div><div class="bar"><i style="width:${pct}%;background:${esc(col("Épargne"))}"></i></div><div class="mute" style="margin-top:8px">Objectif ${ar(o)} · reste ${ar(Math.max(0,o-s))}<br>${ar(mensuel(p))}/mois · ${+p.part||0} % du surplus${db?`<br>Déjà débloqué : ${ar(db)}`:""}</div></div>`}).join("");
  return`${segEp()}${vTotal()}<h1>Mon épargne</h1><p class="mute">On y met, on n'y touche plus. Seule sortie possible : un déblocage exceptionnel et justifié, en bas de page.</p>
- <div class="card dark"><div>Total épargné</div><div class="big">${ar(tot)}</div><div style="opacity:.7;font-size:14px">sur un objectif de ${ar(obj)}</div></div>${cards}${histoEp()}${vDeblocages()}`;
+ <div class="card dark"><div>Total épargné</div><div class="big">${ar(tot)}</div><div style="opacity:.7;font-size:14px">sur un objectif de ${ar(obj)}</div></div>
+ ${sec("e:poches",`${sw("Épargne")}Mes poches`,`${ps.length}<small>poche${ps.length>1?"s":""}</small>`,cards,true)}${histoEp()}${vDeblocages()}`;
 }
 // déblocages de fonds : hors des saisies ordinaires, une exception avec un motif
 function vDeblocages(){
@@ -447,10 +513,10 @@ function vDeblocages(){
  const rows=list.map(t=>{const p=P(t.poste);
   return`<div class="tx" style="--c:#e07b00"><div class="d">${esc(p?p.nom:"Poche supprimée")} · ${esc(t.motif||"Autre")}<small>${esc(fd(t.date,true))}${t.note?" — "+esc(t.note):""} · ${t.hors?"hors budget":"compté dans "+esc(moisLabel(t.mois))}</small></div><div class="m" style="color:#e07b00">−${ar(t.montant)}</div><button class="del" data-del="${esc(t.id)}" aria-label="Annuler ce déblocage">×</button></div>`}).join("");
  const dispo=poches().some(p=>solde(p)>0);
- return`<h2 style="margin-top:34px">Déblocages · exceptions</h2>
+ return sec("e:deb",`<span class="sw" style="background:#e07b00"></span>Déblocages · exceptions`,`${list.length}<small>déblocage${list.length>1?"s":""}</small>`,`
  <div class="alloc"><div class="mute">Pour sortir de l'argent d'une poche uniquement en cas d'exception : objectif atteint, urgence… Chaque déblocage est noté avec son motif.</div>
  <button class="btn ghost" id="debl"${dispo?"":" disabled"}>Débloquer des fonds…</button></div>
- ${rows||`<div class="empty" style="padding:16px 10px">Aucun déblocage : bravo, l'épargne est intacte.</div>`}`;
+ ${rows||`<div class="empty" style="padding:16px 10px">Aucun déblocage : bravo, l'épargne est intacte.</div>`}`);
 }
 /* ---- investissements ---- */
 function vInvest(){
@@ -470,7 +536,7 @@ function vInvest(){
  <div class="card dark"><div>Capital placé</div><div class="big">${ar(T("encours"))}</div><div style="opacity:.75;font-size:14px">Total investi ${ar(mise)} · récupéré ${ar(T("ret"))}<br>Bénéfices cumulés ${ar(ben)}${mise?` · rendement ${(ben/mise*100).toFixed(1).replace(".",",")} %`:""}</div></div>
  ${cards||`<div class="empty" style="padding:20px 10px">Aucun investissement pour l'instant.</div>`}
  <button class="btn" id="ivnew">+ Nouvel investissement</button>
- ${rows?`<h2 style="margin-top:30px">Toutes les opérations</h2>${rows}`:""}`;
+ ${rows?sec("i:ops",`<span class="sw" style="background:${INVC}"></span>Toutes les opérations`,`${list.length}<small>opération${list.length>1?"s":""}</small>`,rows):""}`;
 }
 // créer / modifier un investissement (nom + capital déjà investi avant l'app)
 function ouvrirPlacement(id){
@@ -505,7 +571,7 @@ function ouvrirOpInvest(op,id){
  const sh=document.createElement("div");sh.className="sheet";
  const draw=()=>{
   const keep=k=>sh.querySelector("#"+k)?.value;
-  const mt=keep("io-m")??"",nt=keep("io-n")??"",dt=keep("io-d")||today();
+  const mt=keep("io-m")??"",nt=keep("io-n")??"",dt=keep("io-d")||today(),cp=keep("io-c")||"Banque";
   const p=P(F.poste),x=invest(p),o=F.op==="Investir";
   const srcs=[["","Budget du mois"+(o?" (sort du reste)":" (entre dans le reste)")],...poches().map(q=>[q.id,"Poche « "+q.nom+" » · "+ar(solde(q)).replace(/\u00a0/g," ")])];
   const info=F.op==="Retour"?`Capital encore placé : ${ar(x.encours)}. Un retour de fonds te rend ta mise ; ce qui dépasse est un bénéfice.`
@@ -516,6 +582,7 @@ function ouvrirOpInvest(op,id){
   <label class="f">Investissement<select id="io-p">${placements().map(q=>`<option value="${esc(q.id)}"${q.id===F.poste?" selected":""}>${esc(q.nom)}</option>`).join("")}</select></label>
   <label class="f">Montant (Ar)<input id="io-m" class="amount" inputmode="numeric" autocomplete="off" placeholder="0" value="${esc(mt)}"></label>
   <label class="f">${o?"L'argent vient de":"L'argent va vers"}<select id="io-s">${srcs.map(([v,l])=>`<option value="${esc(v)}"${v===F.ep?" selected":""}>${esc(l)}</option>`).join("")}</select></label>
+  ${F.ep?"":`<label class="f">${libPay(F.op)}<select id="io-c">${PAY.map(k=>`<option${k===cp?" selected":""}>${k}</option>`).join("")}</select></label>`}
   <div class="mute" style="margin-top:6px">${info}</div>
   <label class="f">Date<input id="io-d" type="date" value="${esc(dt)}"></label>
   <label class="f">Note (facultatif)<input id="io-n" value="${esc(nt)}" placeholder="ex. achat stock, remboursement partiel…"></label>
@@ -533,7 +600,7 @@ function ouvrirOpInvest(op,id){
   if(F.op==="Investir"&&F.ep&&m>solde(P(F.ep))){toast(`Il n'y a que ${ar(solde(P(F.ep)))} sur « ${P(F.ep).nom} ».`);return}
   if(F.op==="Retour"&&m>x.encours){toast(`Seulement ${ar(x.encours)} de capital placé : note le surplus en bénéfice.`);return}
   relogIfNeeded();sh.remove();
-  const t={id:uid(),date:d,mois:moisDe(d),poste:p.id,type:F.op,montant:m,ep:F.ep,note:n,ts:Date.now()};
+  const t={id:uid(),date:d,mois:moisDe(d),poste:p.id,type:F.op,montant:m,ep:F.ep,note:n,ts:Date.now()};if(!F.ep)t.pay=sh.querySelector("#io-c").value;
   await store.add(t);toast(`${INVL[F.op]} : ${ar(m)} · ${p.nom}`,()=>store.del(t.id));
  });
 }
@@ -544,13 +611,13 @@ function histoEp(){
   const v=somme(l),d=somme(ld),io=somme(li.filter(t=>t.type==="Investir")),ii=somme(li)-io;cumul+=v-d-io+ii;
   const det=ps.map(p=>{const s=somme(l.filter(t=>t.poste===p.id));return s?`${esc(p.nom)} ${ar(s)}`:""}).filter(Boolean).join(" · ");
   return`<div class="tx nodel" style="--c:${esc(col("Épargne"))}"><div class="d">${nom}<small>${[det,d?`<span style="color:#e07b00">débloqué ${ar(d)}</span>`:"",io?`<span style="color:${INVC}">investi ${ar(io)}</span>`:"",ii?`<span style="color:${INVC}">retour invest. ${ar(ii)}</span>`:""].filter(Boolean).join(" · ")}</small></div><div class="m" style="color:${esc(col("Épargne"))}">${v-d-io+ii?(v-d-io+ii>0?"+":"−")+ar(Math.abs(v-d-io+ii)):"—"}<small>solde ${ar(cumul)}</small></div></div>`}).join("");
- return`<div class="top" style="margin:28px 0 6px"><button class="iconbtn" data-y="-1" aria-label="Année précédente">‹</button><h2>Versements ${y}</h2><button class="iconbtn" data-y="1" aria-label="Année suivante">›</button></div>${rows||`<div class="empty" style="padding:20px 10px">Aucun versement noté en ${y}.</div>`}`;
+ return sec("e:vers",`${sw("Épargne")}Versements par mois`,`${y}`,`<div class="top" style="margin:10px 0 6px"><button class="iconbtn" data-y="-1" aria-label="Année précédente">‹</button><h2>${y}</h2><button class="iconbtn" data-y="1" aria-label="Année suivante">›</button></div>${rows||`<div class="empty" style="padding:20px 10px">Aucun versement noté en ${y}.</div>`}`);
 }
 function vReglages(){
  const sum=t=>S.postes.filter(p=>p.type===t).reduce((a,p)=>a+mensuel(p),0);
  const reste=sum("Revenu")-sum("Épargne")-S.groupes.reduce((a,g)=>a+sum(g),0);
- const pp={};PAY.forEach(k=>pp[k]=0);S.postes.filter(p=>S.groupes.includes(p.type)).forEach(p=>pp[PAY.includes(p.pay)?p.pay:"Espèces"]+=mensuel(p));
- const payOpt=v=>PAY.map(k=>`<option${(v||"Espèces")===k?" selected":""}>${k}</option>`).join("");
+ const pp={};PAY.forEach(k=>pp[k]={e:0,s:0});S.postes.filter(p=>p.type==="Revenu"||p.type==="Épargne"||S.groupes.includes(p.type)).forEach(p=>pp[pPay(p)][p.type==="Revenu"?"e":"s"]+=mensuel(p));
+ const payOpt=v=>PAY.map(k=>`<option${v===k?" selected":""}>${k}</option>`).join("");
  const parts=poches().reduce((a,p)=>a+(+p.part||0),0);
  const opt=v=>Object.entries(FREQ).map(([k,[l]])=>`<option value="${k}"${v===k?" selected":""}>${l}</option>`).join("");
  const A=S.add,tOpt=[...types().map(t=>[t,t==="Revenu"?"Revenu":t==="Épargne"?"Épargne (nouvelle poche)":t==="Fixe"?"Dépense fixe":t==="Variable"?"Dépense variable":"Dépense – "+t]),["__new","+ Nouveau groupe de dépenses…"]].map(([v,l])=>`<option value="${esc(v)}"${A.type===v?" selected":""}>${esc(l)}</option>`).join("");
@@ -559,18 +626,18 @@ function vReglages(){
  <label class="f">Type<select id="a-type">${tOpt}</select></label>
  ${A.type==="__new"?`<label class="f">Nom du nouveau groupe<input id="a-grp" value="${esc(A.grp||"")}" placeholder="ex. Transport, Santé"></label>`:""}
  <div class="duo"><label class="f">Montant (Ar)<input id="a-mt" inputmode="numeric" value="${esc(fi(A.montant))}" placeholder="0"></label><label class="f">Fréquence<select id="a-fq">${opt(A.freq)}</select></label></div>
- ${A.type!=="Revenu"&&A.type!=="Épargne"?`<label class="f">Payé en<select id="a-pay">${payOpt(A.pay)}</select></label>`:""}
+ ${`<label class="f">${libPay(A.type==="__new"?"Dépense":A.type)}<select id="a-pay">${payOpt(PAY.includes(A.pay)?A.pay:A.type==="Revenu"||A.type==="Épargne"?"Banque":"Espèces")}</select></label>`}
  ${A.type==="Épargne"?`<div class="duo"><label class="f">Objectif (Ar)<input id="a-obj" inputmode="numeric" value="${esc(fi(A.objectif))}"></label><label class="f">% du surplus<input id="a-part" inputmode="numeric" value="${esc(fi(A.part))}"></label></div>`:""}
  <button class="btn" id="addok">Ajouter</button></div>`;
- const grp=types().map(type=>`<div class="gh"><h2>${sw(type)}${esc(lab(type))}</h2><input type="color" data-col="${esc(type)}" value="${esc(col(type))}" aria-label="Couleur de ${esc(lab(type))}">${isDep(type)&&!S.postes.some(p=>p.type===type)?`<button class="del" data-rmg="${esc(type)}" aria-label="Supprimer ce groupe">×</button>`:""}</div>`+
+ const grp=types().map(type=>sec("r:"+type,sw(type)+esc(lab(type)),`${ar(sum(type))}<small>/ mois</small>`,`<div class="gh" style="margin:10px 0 0"><span class="mute" style="flex:1">Couleur du groupe</span><input type="color" data-col="${esc(type)}" value="${esc(col(type))}" aria-label="Couleur de ${esc(lab(type))}">${isDep(type)&&!S.postes.some(p=>p.type===type)?`<button class="del" data-rmg="${esc(type)}" aria-label="Supprimer ce groupe">×</button>`:""}</div>`+
   S.postes.filter(p=>p.type===type).map(p=>`<div class="set" data-id="${esc(p.id)}" style="--c:${esc(col(type))}">
    <div class="name"><label>Nom<input data-k="nom" value="${esc(p.nom)}"></label><button class="del" data-rm="${esc(p.id)}" aria-label="Supprimer ${esc(p.nom)}">×</button></div>
    <div class="duo"><label>Montant (Ar)<input data-k="montant" inputmode="numeric" value="${esc(fi(p.montant))}"></label><label>Fréquence<select data-k="freq">${opt(p.freq)}</select></label></div>
-   ${isDep(type)?`<label>Payé en<select data-k="pay">${payOpt(p.pay)}</select></label>`:""}
-   <div class="eq">= ${ar(mensuel(p))} par mois${isDep(type)?" · "+esc(p.pay||"Espèces"):""}</div>
+   <label>${libPay(type)}<select data-k="pay">${payOpt(pPay(p))}</select></label>
+   <div class="eq">= ${ar(mensuel(p))} par mois · ${esc(pPay(p))}</div>
    ${type==="Épargne"?`<div class="duo"><label>Objectif (Ar)<input data-k="objectif" inputmode="numeric" value="${esc(fi(p.objectif||0))}"></label><label>% du surplus<input data-k="part" inputmode="numeric" value="${esc(fi(p.part||0))}"></label></div>
    <label>Déjà épargné avant l'app (Ar)<input data-k="depart" inputmode="numeric" value="${esc(fi(p.depart||0))}"></label>`:""}</div>`).join("")+
-  `<div class="duo"><button class="btn ghost sm" data-new="${esc(type)}" aria-label="Ajouter ${type==="Épargne"?"une poche":"un poste"}">+ Ajouter</button><button class="btn sm" data-savecfg="${esc(type)}">Enregistrer</button></div>`).join("");
+  `<div class="duo"><button class="btn ghost sm" data-new="${esc(type)}" aria-label="Ajouter ${type==="Épargne"?"une poche":"un poste"}">+ Ajouter</button><button class="btn sm" data-savecfg="${esc(type)}">Enregistrer</button></div>`)).join("");
  const sheet=L.sheetId?`<a class="btn ghost" href="https://docs.google.com/spreadsheets/d/${esc(L.sheetId)}/edit" target="_blank" rel="noopener">Ouvrir mon Google Sheets</a>`:"";
  const drive=!CLIENT_ID?`<p class="mute">L'app n'est pas encore reliée à Google (réglage <code>clientId</code> vide dans config.js) : tes données restent sur ce téléphone.</p>`
   :L.email?`<p class="mute">Connecté à <b>${esc(L.email)}</b>. Tout est recopié dans le Google Sheets « ${esc(SHEET_NAME)} » de ton Drive dès qu'il y a du réseau.</p>${sheet}<button class="btn ghost" data-sync="1">Sauvegarder maintenant</button><button class="btn ghost" id="logout">Se déconnecter de Google</button>`
@@ -578,11 +645,10 @@ function vReglages(){
  return`<h1>Mon budget prévu</h1>
  <div class="alloc">Reste à allouer : <b class="${reste!==0?"warn":""}">${ar(reste)}</b><div class="mute">${reste===0?"Chaque Ar a sa place.":reste>0?"Ajoute-le à une poche d'épargne pour que chaque Ar ait sa place.":"Ton budget prévu dépasse tes revenus : réduis les variables."}</div>
  ${parts!==100?`<div class="warn" style="margin-top:6px">Les % du surplus font ${parts} % au lieu de 100 %.</div>`:""}</div>
- <div class="alloc"><b>Dépenses prévues par moyen de paiement</b>${PAY.map(k=>`<div class="l" style="display:flex;justify-content:space-between;gap:10px;margin-top:6px"><span><span class="sw" style="background:${PAYC[k]}"></span>${k} <span class="mute">· ${PAYTXT[k]}</span></span><b style="white-space:nowrap">${ar(pp[k])}</b></div>`).join("")}<div class="mute" style="margin-top:6px">Par mois. Choisis le moyen de chaque poste avec « Payé en ».</div></div>
+ <div class="alloc"><b>Reste prévu par compte</b>${PAY.map(k=>{const x=pp[k],r=x.e-x.s;return`<div style="display:flex;justify-content:space-between;gap:10px;margin-top:8px"><span><span class="sw" style="background:${PAYC[k]}"></span>${k}</span><b class="${r<0?"warn":""}" style="white-space:nowrap">${r<0?"−":""}${ar(Math.abs(r))}</b></div><div class="mute" style="font-size:13px">entrées ${ar(x.e)} · sorties ${ar(x.s)} (${PAYTXT[k]})</div>`}).join("")}<div class="mute" style="margin-top:8px">Par mois. Un reste négatif veut dire qu'il faudra y transférer de l'argent depuis un autre compte. Choisis le compte de chaque poste juste en dessous.</div></div>
  ${grp}<button class="btn" id="savecfg">Enregistrer mon budget</button>
- <h2>Ajouter</h2>${form}
- <h2>Mes données</h2>${drive}
- <button class="btn ghost" id="cp">Copier les lignes (format Journal Excel)</button>`;
+ ${sec("r:add",`<span class="sw" style="background:var(--ink)"></span>Ajouter une catégorie`,"",form)}
+ ${sec("r:data",`<span class="sw" style="background:var(--mute)"></span>Mes données`,L.email?"Drive":"",`${drive}<button class="btn ghost" id="cp">Copier les lignes (format Journal Excel)</button>`)}`;
 }
 
 /* ================= rendu et actions ================= */
@@ -601,12 +667,12 @@ function render(){
 }
 function route(){const h=location.hash.slice(1);view=["accueil","saisir","historique","epargne","reglages"].includes(h)?h:"accueil";if(view==="saisir"&&!S.form.date)S.form.date=today();render();if(view==="saisir")setTimeout(()=>document.getElementById("mt")?.focus(),50)}
 let tt;function toast(msg,undo){document.querySelector(".toast")?.remove();clearTimeout(tt);const d=document.createElement("div");d.className="toast";d.setAttribute("role","status");const s=document.createElement("span");s.textContent=msg;d.append(s);if(undo){const b=document.createElement("button");b.textContent="Annuler";b.onclick=()=>{d.remove();undo()};d.append(b)}document.body.append(d);tt=setTimeout(()=>d.remove(),5000)}
-async function addTx(posteId,montant,date,note,pay){const p=P(posteId);const t={id:uid(),date,mois:moisDe(date),poste:posteId,type:p.type,montant,note:note||"",ts:Date.now()};if(isDep(p.type))t.pay=PAY.includes(pay)?pay:p.pay||"Espèces";await store.add(t);return t}
+async function addTx(posteId,montant,date,note,pay){const p=P(posteId);const t={id:uid(),date,mois:moisDe(date),poste:posteId,type:p.type,montant,note:note||"",ts:Date.now()};t.pay=PAY.includes(pay)?pay:pPay(p);await store.add(t);return t}
 function readAdd(){const v=id=>document.getElementById(id)?.value;const A=S.add;if(!document.getElementById("a-nom"))return;A.nom=v("a-nom");A.type=v("a-type");A.montant=v("a-mt");A.freq=v("a-fq");A.grp=v("a-grp")??A.grp;A.objectif=v("a-obj")??A.objectif;A.part=v("a-part")??A.part;A.pay=v("a-pay")??A.pay}
 function readSettings(){document.querySelectorAll(".set").forEach(el=>{const p=P(el.dataset.id);if(!p)return;el.querySelectorAll("[data-k]").forEach(i=>{const k=i.dataset.k;p[k]=k==="nom"||k==="freq"||k==="pay"?i.value:parseAr(i.value)})})}
-const cfgNow=()=>({postes:S.postes,groupes:S.groupes,couleurs:S.couleurs,periodes:S.periodes});
+const cfgNow=()=>({postes:S.postes,groupes:S.groupes,couleurs:S.couleurs,periodes:S.periodes,soldes:S.soldes});
 function csv(){const all=[...L.tx].sort((a,b)=>a.date.localeCompare(b.date));
- return"Date\tPoste\tDescription\tMontant\n"+all.map(t=>{const[y,m,d]=t.date.split("-");return[`${d}/${m}/${y}`,P(t.poste)?.nom||"Poste supprimé",(t.note||"").replace(/\s+/g," "),t.montant].join("\t")}).join("\n")}
+ return"Date\tPoste\tDescription\tMontant\n"+all.map(t=>{const[y,m,d]=t.date.split("-");return[`${d}/${m}/${y}`,(isTr(t)?`${t.pay} → ${t.vers}`:P(t.poste)?.nom||"Poste supprimé"),(t.note||"").replace(/\s+/g," "),t.montant].join("\t")}).join("\n")}
 
 app.addEventListener("click",async e=>{
  const el=e.target.closest("button");if(!el)return;
@@ -618,13 +684,13 @@ app.addEventListener("click",async e=>{
  if(el.dataset.y){shiftAn(+el.dataset.y);return}
  if(el.dataset.vue){S.vue=el.dataset.vue;render();window.scrollTo(0,0);return}
  if(el.dataset.goto){S.mois=el.dataset.goto;S.vue="mois";store.emit();window.scrollTo(0,0);return}
- if(el.dataset.add){const p=P(el.dataset.add);S.form={type:isDep(p.type)?"Dépense":p.type,poste:p.id,pay:p.pay||"Espèces",date:today()};location.hash="saisir";return}
- if(el.dataset.t){S.form.type=el.dataset.t;S.form.poste=null;render();return}
- if(el.dataset.p){S.form.poste=el.dataset.p;S.form.pay=(P(el.dataset.p)||{}).pay||"Espèces";render();return}
+ if(el.dataset.add){const p=P(el.dataset.add);S.form={type:isDep(p.type)?"Dépense":p.type,poste:p.id,pay:pPay(p),date:today()};location.hash="saisir";return}
+ if(el.dataset.t){S.form.type=el.dataset.t;S.form.poste=null;S.form.pay=null;render();return}
+ if(el.dataset.p){S.form.poste=el.dataset.p;S.form.pay=pPay(P(el.dataset.p));render();return}
  if(el.dataset.pay){S.form.pay=el.dataset.pay;render();return}
  if(el.id==="save"){e.preventDefault();const m=parseAr(document.getElementById("mt").value),d=document.getElementById("dt").value||today(),n=document.getElementById("nt").value.trim();
   if(m<=0){toast("Saisis un montant positif.");return}
-  el.disabled=true;const t=await addTx(S.form.poste,m,d,n,S.form.pay);S.form={type:S.form.type,poste:null,date:today()};if(t.mois!==S.mois){S.mois=t.mois;store.emit()}location.hash="accueil";toast(`${ar(m)} noté : ${P(t.poste).nom}`,()=>store.del(t.id));return}
+  el.disabled=true;const t=await addTx(S.form.poste,m,d,n,S.form.pay||(S.form.type==="Dépense"?"Espèces":"Banque"));S.form={type:S.form.type,poste:null,date:today()};if(t.mois!==S.mois){S.mois=t.mois;store.emit()}location.hash="accueil";toast(`${ar(m)} noté : ${P(t.poste).nom}`,()=>store.del(t.id));return}
  if(el.dataset.per){S.perEdit=true;S.perForm=null;render();return}
  if(el.dataset.perno){S.perEdit=false;S.perForm=null;render();return}
  if(el.dataset.perdel){const m=S.mois,old=S.periodes[m];delete S.periodes[m];S.perEdit=false;S.perForm=null;await store.saveConfig(cfgNow());store.emit();
@@ -635,23 +701,27 @@ app.addEventListener("click",async e=>{
  if(el.id==="ivnew"){ouvrirPlacement();return}
  if(el.dataset.ived){ouvrirPlacement(el.dataset.ived);return}
  if(el.dataset.iop){ouvrirOpInvest(el.dataset.iop,el.dataset.iv);return}
+ if(el.id==="point"){ouvrirPoint();return}
+ if(el.id==="transf"){ouvrirTransfert();return}
+ if(el.dataset.edit){ouvrirEdition(el.dataset.edit);return}
  if(el.dataset.del){const t=L.tx.find(x=>x.id===el.dataset.del);if(!t)return;await store.del(t.id);toast("Ligne supprimée",()=>store.add({...t,id:uid(),ts:Date.now()}));return}
  if(el.id==="virer"){const b=bilan(),ps=poches();if(b.reste<=0)return;
   const pr=periode(S.mois),tj=today(),d=tj<pr.d?pr.d:tj>pr.f?pr.f:tj;
   const sh=document.createElement("div");sh.className="sheet";sh.innerHTML=`<div class="p" role="dialog" aria-label="Virer le surplus"><h2 style="margin-top:0">Virer ${ar(b.reste)} sur l'épargne</h2>${ps.map(p=>`<div class="tx nodel"><span>${esc(p.nom)}</span><b class="m">${ar(Math.round(b.reste*(+p.part||0)/100))}</b></div>`).join("")}<p class="mute">Fais d'abord les virements, puis confirme : ils seront notés au ${esc(d.split("-").reverse().join("/"))}.</p><button class="btn" data-ok>C'est fait, je confirme</button><button class="btn ghost" data-no>Pas encore</button></div>`;
   document.body.append(sh);sh.addEventListener("click",async ev=>{if(ev.target===sh||ev.target.closest("[data-no]"))sh.remove();if(ev.target.closest("[data-ok]")){relogIfNeeded();sh.remove();let left=b.reste;for(const[i,p]of ps.entries()){const v=i===ps.length-1?left:Math.round(b.reste*(+p.part||0)/100);left-=v;if(v>0)await addTx(p.id,v,d,"Surplus du mois")}toast("Surplus versé sur tes poches")}});return}
  if(el.dataset.rm){readSettings();readAdd();const p=P(el.dataset.rm);S.postes=S.postes.filter(x=>x.id!==p.id);render();toast(`« ${p.nom} » retiré (enregistre pour valider)`,()=>{S.postes.push(p);render()});return}
- if(el.dataset.new){readSettings();readAdd();const t=el.dataset.new;S.postes.push({id:"p"+uid(),type:t,nom:t==="Épargne"?"Nouvelle poche":"Nouveau poste",montant:0,freq:"mois",...(t==="Épargne"?{objectif:0,depart:0,part:0}:isDep(t)?{pay:"Espèces"}:{})});render();return}
+ if(el.dataset.new){readSettings();readAdd();const t=el.dataset.new;S.postes.push({id:"p"+uid(),type:t,nom:t==="Épargne"?"Nouvelle poche":"Nouveau poste",montant:0,freq:"mois",...(t==="Épargne"?{objectif:0,depart:0,part:0}:{})});render();return}
  if(el.id==="addok"){readSettings();readAdd();const A=S.add,nom=(A.nom||"").trim();let type=A.type;
   if(!nom){toast("Donne un nom à la catégorie.");return}
   if(type==="__new"){const g=(A.grp||"").trim();if(!g||["Revenu","Épargne"].includes(g)){toast("Donne un nom au nouveau groupe.");return}if(!S.groupes.includes(g)){S.groupes.push(g);if(!S.couleurs[g])S.couleurs[g]=PAL[(S.groupes.length-3+PAL.length)%PAL.length]}type=g}
-  S.postes.push({id:"p"+uid(),type,nom,montant:parseAr(A.montant),freq:A.freq||"mois",...(type==="Épargne"?{objectif:parseAr(A.objectif),depart:0,part:parseAr(A.part)}:isDep(type)?{pay:PAY.includes(A.pay)?A.pay:"Espèces"}:{})});
+  S.postes.push({id:"p"+uid(),type,nom,montant:parseAr(A.montant),freq:A.freq||"mois",pay:PAY.includes(A.pay)?A.pay:undefined,...(type==="Épargne"?{objectif:parseAr(A.objectif),depart:0,part:parseAr(A.part)}:{})});
   S.add={type,freq:"mois"};await store.saveConfig(cfgNow());toast(`« ${nom} » ajouté`);render();return}
  if(el.dataset.rmg){readSettings();S.groupes=S.groupes.filter(g=>g!==el.dataset.rmg);render();toast("Groupe retiré (enregistre pour valider)");return}
  if(el.id==="savecfg"||el.dataset.savecfg){readSettings();await store.saveConfig(cfgNow());toast(el.dataset.savecfg?`${lab(el.dataset.savecfg)} : enregistré`:"Budget enregistré");render();return}
  if(el.id==="cp"){try{await navigator.clipboard.writeText(csv());toast("Lignes copiées : colle-les dans le Journal Excel")}catch(err){toast("Copie impossible sur cet appareil.")}return}
 });
 app.addEventListener("submit",e=>e.preventDefault());
+app.addEventListener("toggle",e=>{const d=e.target;if(!d.dataset||!d.dataset.sec)return;OUV[d.dataset.sec]=d.open;try{localStorage.setItem("ouvert",JSON.stringify(OUV))}catch(x){}},true);
 // formatage en direct des montants pendant la saisie, sans faire sauter le curseur
 function fmtInput(e){const i=e.target;if(!i.matches||!i.matches("input[inputmode=numeric]"))return;
  const pos=i.selectionStart??i.value.length,avant=i.value.slice(0,pos).replace(/\D/g,"").length,v=fi(i.value);if(v===i.value)return;
@@ -677,6 +747,105 @@ async function savePeriode(){
  toast(`${moisLabel(m)} : du ${fd(d)} au ${fd(f)}${msg.length?" · "+msg.join(", "):""}`);
 }
 
+/* ---- faire le point : soldes de début et en main, par compte ---- */
+function ouvrirPoint(){
+ const m=S.mois,so=soldesMois(m),o=comptes(bilan()),pr=periode(m);
+ const sh=document.createElement("div");sh.className="sheet";
+ sh.innerHTML=`<div class="p" role="dialog" aria-modal="true" aria-label="Ce que j'ai en main">
+ <h2 style="margin-top:0">Ce que j'ai en main</h2>
+ <p class="mute" style="margin-top:-4px">${esc(moisLabel(m))} · du ${esc(fd(pr.d))} au ${esc(fd(pr.f))}<br>Compte tes espèces, regarde ton solde MVola et banque. Laisse vide ce que tu ne sais pas.</p>
+ ${PAY.map(k=>{const d=so.d[k],f=so.f[k],calc=(d||0)+o[k].reel;return`<div class="set" style="--c:${PAYC[k]}"><b style="display:block;margin-top:8px">${k}</b>
+  <div class="duo"><label>Au début de la période<input data-sd="${k}" inputmode="numeric" value="${d===undefined?"":esc(fi(Math.abs(d)))}" placeholder="0"></label><label>En main maintenant<input data-sf="${k}" inputmode="numeric" value="${f===undefined?"":esc(fi(Math.abs(f)))}" placeholder="à saisir"></label></div>
+  <div class="eq">${so.src[k]==="reporté"?"Début reporté du mois précédent · ":""}l'app calcule ${(calc<0?"−":"")+ar(Math.abs(calc))}</div></div>`}).join("")}
+ <p class="mute">Si ton épargne est sur le même compte que ton argent courant, ne compte que la partie hors épargne.</p>
+ <button class="btn" data-ok>Enregistrer</button><button class="btn ghost" data-no>Annuler</button></div>`;
+ document.body.append(sh);sh.addEventListener("input",fmtInput);
+ sh.addEventListener("click",async ev=>{
+  if(ev.target===sh||ev.target.closest("[data-no]")){sh.remove();return}
+  if(!ev.target.closest("[data-ok]"))return;
+  const n={d:{},f:{}};
+  sh.querySelectorAll("[data-sd]").forEach(i=>{if(i.value.trim()!==""&&!(so.src[i.dataset.sd]==="reporté"&&parseAr(i.value)===so.d[i.dataset.sd]))n.d[i.dataset.sd]=parseAr(i.value)});
+  sh.querySelectorAll("[data-sf]").forEach(i=>{if(i.value.trim()!=="")n.f[i.dataset.sf]=parseAr(i.value)});
+  relogIfNeeded();sh.remove();const old=S.soldes[m];
+  S.soldes={...S.soldes,[m]:n};if(!Object.keys(n.d).length&&!Object.keys(n.f).length)delete S.soldes[m];
+  await store.saveConfig(cfgNow());store.emit();
+  toast("Soldes enregistrés",async()=>{S.soldes={...S.soldes};if(old)S.soldes[m]=old;else delete S.soldes[m];await store.saveConfig(cfgNow());store.emit()});
+ });
+}
+// retrait, dépôt, transfert entre Banque, MVola et Espèces : ne change pas le budget, seulement où est l'argent
+function ouvrirTransfert(t0){
+ const sh=document.createElement("div");sh.className="sheet";
+ const F={de:t0?t0.pay:"Banque",vers:t0?t0.vers:"Espèces"};
+ const draw=()=>{const keep=id=>sh.querySelector("#"+id)?.value;const mt=keep("tr-m")??(t0?fi(t0.montant):""),dt=keep("tr-d")||(t0?t0.date:today()),nt=keep("tr-n")??(t0?t0.note||"":"");
+  const seg=(k,v)=>`<div class="seg" style="margin-top:6px">${PAY.map(x=>`<button type="button" data-${k}="${x}" class="${v===x?"on":""}" aria-pressed="${v===x}"${k==="vers"&&x===F.de?" disabled":""}>${x}</button>`).join("")}</div>`;
+  sh.innerHTML=`<div class="p" role="dialog" aria-modal="true" aria-label="Retrait ou transfert">
+  <h2 style="margin-top:0">${t0?"Modifier le transfert":"Retrait / transfert"}</h2>
+  <p class="mute" style="margin-top:-4px">L'argent change de compte sans être dépensé : retrait au guichet, dépôt, envoi banque → MVola… Les frais se notent à part, en dépense.</p>
+  <label class="f">Montant (Ar)<input id="tr-m" class="amount" inputmode="numeric" autocomplete="off" placeholder="0" value="${esc(mt)}"></label>
+  <div class="grp" style="font-weight:700;color:var(--ink)">De</div>${seg("de",F.de)}
+  <div class="grp" style="font-weight:700;color:var(--ink)">Vers</div>${seg("vers",F.vers)}
+  <label class="f">Date<input id="tr-d" type="date" value="${esc(dt)}"></label>
+  <label class="f">Note (facultatif)<input id="tr-n" value="${esc(nt)}" placeholder="ex. retrait distributeur"></label>
+  <button class="btn" data-ok>Enregistrer</button>${t0?`<div class="duo"><button class="btn ghost sm" data-rm>Supprimer</button><button class="btn ghost sm" data-no>Annuler</button></div>`:`<button class="btn ghost" data-no>Annuler</button>`}</div>`};
+ draw();document.body.append(sh);sh.addEventListener("input",fmtInput);
+ sh.addEventListener("click",async ev=>{
+  if(ev.target===sh||ev.target.closest("[data-no]")){sh.remove();return}
+  const b1=ev.target.closest("[data-de]"),b2=ev.target.closest("[data-vers]");
+  if(b1){F.de=b1.dataset.de;if(F.vers===F.de)F.vers=PAY.find(x=>x!==F.de);draw();return}
+  if(b2){F.vers=b2.dataset.vers;draw();return}
+  if(t0&&ev.target.closest("[data-rm]")){sh.remove();await store.del(t0.id);toast("Transfert supprimé",()=>store.add({...t0,id:uid(),ts:Date.now()}));return}
+  if(!ev.target.closest("[data-ok]"))return;
+  const m=parseAr(sh.querySelector("#tr-m").value),d=sh.querySelector("#tr-d").value||today(),n=sh.querySelector("#tr-n").value.trim();
+  if(m<=0){toast("Saisis un montant positif.");return}
+  relogIfNeeded();sh.remove();
+  const t={...(t0||{id:uid(),ts:Date.now()}),date:d,mois:moisDe(d),poste:"",type:"Transfert",montant:m,pay:F.de,vers:F.vers,note:n};
+  if(t0){t.u=Date.now();await store.upd(t);toast("Transfert modifié",()=>store.upd({...t0,u:Date.now()}))}
+  else{await store.add(t);toast(`${ar(m)} : ${F.de} → ${F.vers}`,()=>store.del(t.id))}
+ });
+}
+/* ---- modifier une ligne du journal ---- */
+function ouvrirEdition(id){
+ const o=L.tx.find(x=>x.id===id);if(!o)return;
+ if(isTr(o))return ouvrirTransfert(o);
+ const db=o.type==="Déblocage",iv=isInv(o),po=P(o.poste);
+ const fam=db||iv?[]:S.postes.filter(p=>isDep(o.type)?S.groupes.includes(p.type):p.type===o.type);
+ let pay=payDe(o);
+ const titre=db?"le déblocage":iv?"l'opération ("+INVL[o.type].toLowerCase()+")":o.type==="Revenu"?"le revenu":o.type==="Épargne"?"le versement":"la dépense";
+ const sh=document.createElement("div");sh.className="sheet";
+ const payH=()=>`<div class="grp" style="font-weight:700;color:var(--ink)">${libPay(o.type)}${db||iv?" <span class=\"mute\" style=\"font-weight:400\">(si l'argent passe par le budget du mois)</span>":""}</div><div class="seg" style="margin-top:6px">${PAY.map(k=>`<button type="button" data-cp="${k}" class="${pay===k?"on":""}" aria-pressed="${pay===k}">${k}</button>`).join("")}</div>`;
+ sh.innerHTML=`<div class="p" role="dialog" aria-modal="true" aria-label="Modifier ${esc(titre)}">
+ <h2 style="margin-top:0">Modifier ${esc(titre)}</h2>
+ <p class="mute" style="margin-top:-4px">${esc(po?po.nom:"Poste supprimé")} · noté le ${esc(fd(o.date,true))}</p>
+ <label class="f">Montant (Ar)<input id="ed-m" class="amount" inputmode="numeric" autocomplete="off" value="${esc(fi(o.montant))}"></label>
+ ${fam.length?`<label class="f">Poste<select id="ed-p">${(isDep(o.type)?S.groupes:[o.type]).map(g=>{const l=fam.filter(p=>p.type===g);return l.length?`<optgroup label="${esc(lab(g))}">${l.map(p=>`<option value="${esc(p.id)}"${p.id===o.poste?" selected":""}>${esc(p.nom)}</option>`).join("")}</optgroup>`:""}).join("")}</select></label>`:""}
+ ${iv?`<label class="f">${o.type==="Investir"?"L'argent vient de":"L'argent va vers"}<select id="ed-s"><option value="">Budget du mois</option>${poches().map(q=>`<option value="${esc(q.id)}"${q.id===o.ep?" selected":""}>Poche « ${esc(q.nom)} »</option>`).join("")}</select></label>`:""}
+ ${db?`<label class="chk"><input type="checkbox" id="ed-b"${o.hors?"":" checked"}><span>Compter cet argent dans le reste du mois</span></label>`:""}
+ <div id="ed-c">${payH()}</div>
+ <label class="f">Date<input id="ed-d" type="date" value="${esc(o.date)}"></label>
+ <label class="f">Note${db&&o.motif!=="Objectif atteint"?"":" (facultatif)"}<input id="ed-n" value="${esc(o.note||"")}"></label>
+ <button class="btn" data-ok>Enregistrer les modifications</button>
+ <div class="duo"><button class="btn ghost sm" data-rm>Supprimer</button><button class="btn ghost sm" data-no>Annuler</button></div></div>`;
+ document.body.append(sh);sh.addEventListener("input",fmtInput);
+ sh.addEventListener("change",e=>{if(e.target.id==="ed-p"&&!o.pay){pay=pPay(P(e.target.value));sh.querySelector("#ed-c").innerHTML=payH()}});
+ sh.addEventListener("click",async ev=>{
+  if(ev.target===sh||ev.target.closest("[data-no]")){sh.remove();return}
+  const cb=ev.target.closest("[data-cp]");if(cb){pay=cb.dataset.cp;sh.querySelector("#ed-c").innerHTML=payH();return}
+  if(ev.target.closest("[data-rm]")){sh.remove();await store.del(o.id);toast("Ligne supprimée",()=>store.add({...o,id:uid(),ts:Date.now()}));return}
+  if(!ev.target.closest("[data-ok]"))return;
+  const v=k=>sh.querySelector(k)?.value,m=parseAr(v("#ed-m")),d=v("#ed-d")||o.date,n=v("#ed-n").trim();
+  if(m<=0){toast("Saisis un montant positif.");return}
+  const t={...o,montant:m,date:d,mois:moisDe(d),note:n,pay,u:Date.now()};
+  if(fam.length){t.poste=v("#ed-p");t.type=P(t.poste).type}
+  if(db){t.hors=!sh.querySelector("#ed-b").checked;const dispo=solde(po)+(+o.montant||0);
+   if(m>dispo){toast(`Il n'y a que ${ar(dispo)} sur « ${po.nom} ».`);return}
+   if(o.motif!=="Objectif atteint"&&!n){toast("Précise le motif du déblocage.");return}}
+  if(iv){t.ep=v("#ed-s");
+   if(t.type==="Investir"&&t.ep){const q=P(t.ep),dispo=solde(q)+(o.ep===t.ep?+o.montant||0:0);if(m>dispo){toast(`Il n'y a que ${ar(dispo)} sur « ${q.nom} ».`);return}}
+   if(t.type==="Retour"&&po){const dispo=invest(po).encours+(+o.montant||0);if(m>dispo){toast(`Seulement ${ar(dispo)} de capital placé : note le surplus en bénéfice.`);return}}}
+  relogIfNeeded();sh.remove();await store.upd(t);
+  toast(t.mois!==o.mois?`Modifié · déplacé en ${moisLabel(t.mois)}`:"Ligne modifiée",()=>store.upd({...o,u:Date.now()}));
+ });
+}
 /* ---- déblocage de fonds d'épargne (exception) ---- */
 function ouvrirDeblocage(){
  const ps=poches().filter(p=>solde(p)>0);if(!ps.length)return;
@@ -685,7 +854,7 @@ function ouvrirDeblocage(){
  const draw=()=>{
   const p=P(F.poste),s=solde(p),o=+p.objectif||0;
   const keep=id=>sh.querySelector("#"+id)?.value;
-  const mt=keep("db-m")??"",nt=keep("db-n")??"",dt=keep("db-d")||today(),chk=sh.querySelector("#db-b");
+  const mt=keep("db-m")??"",nt=keep("db-n")??"",dt=keep("db-d")||today(),chk=sh.querySelector("#db-b"),cp=keep("db-c")||"Banque";
   const compte=chk?chk.checked:false;
   sh.innerHTML=`<div class="p" role="dialog" aria-modal="true" aria-label="Débloquer des fonds">
   <h2 style="margin-top:0">Débloquer des fonds</h2>
@@ -697,6 +866,7 @@ function ouvrirDeblocage(){
   <div class="chips">${MOTIFS.map(k=>`<button type="button" class="chip${F.motif===k?" on":""}" style="--c:#e07b00" data-motif="${esc(k)}" aria-pressed="${F.motif===k}">${esc(k)}</button>`).join("")}</div>
   <label class="f">${F.motif==="Objectif atteint"?"Précision (facultatif)":"Précise le motif (obligatoire)"}<input id="db-n" value="${esc(nt)}" placeholder="${F.motif==="Urgence"?"ex. hospitalisation, réparation…":"ex. achat de l'ordinateur"}"></label>
   <label class="chk"><input type="checkbox" id="db-b"${compte?" checked":""}><span>Compter cet argent dans le reste du mois<small class="mute">Coche s'il sert à payer des dépenses que tu notes dans l'app (ex. urgence notée en imprévu). Décoche pour un achat hors budget.</small></span></label>
+  <label class="f">Versé sur (si compté dans le mois)<select id="db-c">${PAY.map(k=>`<option${k===cp?" selected":""}>${k}</option>`).join("")}</select></label>
   <label class="f">Date<input id="db-d" type="date" value="${esc(dt)}"></label>
   <button class="btn" data-ok>Confirmer le déblocage</button><button class="btn ghost" data-no>Annuler</button></div>`;
  };
@@ -714,11 +884,11 @@ function ouvrirDeblocage(){
   if(!F.motif){toast("Choisis le motif du déblocage.");return}
   if(F.motif!=="Objectif atteint"&&!n){toast("Précise le motif : c'est ce qui en fait une exception.");return}
   relogIfNeeded();sh.remove();
-  const t={id:uid(),date:d,mois:moisDe(d),poste:p.id,type:"Déblocage",montant:m,motif:F.motif,hors:!compte,note:n,ts:Date.now()};
+  const t={id:uid(),date:d,mois:moisDe(d),poste:p.id,type:"Déblocage",montant:m,motif:F.motif,hors:!compte,note:n,pay:sh.querySelector("#db-c").value,ts:Date.now()};
   await store.add(t);toast(`${ar(m)} débloqué de « ${p.nom} »`,()=>store.del(t.id));
  });
 }
-app.addEventListener("change",e=>{if(e.target.matches(".set select")||e.target.id==="a-type"||e.target.id==="a-fq"){readSettings();readAdd();render()}if(e.target.dataset.col){readSettings();readAdd();S.couleurs={...S.couleurs,[e.target.dataset.col]:e.target.value};render();toast("Couleur changée (enregistre pour la garder)")}});
+app.addEventListener("change",e=>{if(e.target.matches(".set select")||e.target.id==="a-type"||e.target.id==="a-fq"){readSettings();readAdd();if(e.target.id==="a-type")S.add.pay=null;render()}if(e.target.dataset.col){readSettings();readAdd();S.couleurs={...S.couleurs,[e.target.dataset.col]:e.target.value};render();toast("Couleur changée (enregistre pour la garder)")}});
 window.addEventListener("hashchange",route);
 route();boot();
 }
